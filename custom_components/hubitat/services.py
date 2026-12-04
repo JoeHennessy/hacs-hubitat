@@ -1,8 +1,6 @@
 import json
 from logging import getLogger
-from typing import cast
-
-import voluptuous as vol
+from typing import Any, cast
 
 from custom_components.hubitat.hubitatmaker.const import DeviceAttribute
 from homeassistant.config_entries import ConfigEntry
@@ -17,6 +15,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.util.json import JsonValueType
 
 from .alarm_control_panel import HubitatSecurityKeypad
+from .compat import vol
 from .const import (
     ATTR_ARGUMENTS,
     ATTR_CODE,
@@ -31,13 +30,16 @@ from .const import (
     ServiceName,
 )
 from .device import HubitatEntity
-from .hub import Hub
+from .hub import Hub, get_domain_data
 from .lock import HubitatLock
 
 _LOGGER = getLogger(__name__)
 
 CLEAR_CODE_SCHEMA = vol.Schema(
-    {vol.Required(ATTR_ENTITY_ID): cv.entity_id, vol.Required(ATTR_POSITION): int}
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Required(ATTR_POSITION): int,
+    }
 )
 GET_CODES_SCHEMA = vol.Schema({vol.Required(ATTR_ENTITY_ID): cv.entity_id})
 SEND_COMMAND_SCHEMA = vol.Schema(
@@ -73,9 +75,12 @@ def async_register_services(
     hass: HomeAssistant,
     entry: ConfigEntry,
 ) -> None:
+    _ = entry  # Unused but required by interface
+
     def get_entity(service: ServiceCall) -> HubitatEntity:
         entity_id = cast(str, service.data.get(ATTR_ENTITY_ID))
-        hubs = cast(list[Hub], hass.data[DOMAIN].values())
+        domain_data = get_domain_data(hass)
+        hubs = domain_data.values()
         for hub in hubs:
             for entity in hub.entities:
                 if entity.entity_id == entity_id:
@@ -90,10 +95,10 @@ def async_register_services(
     async def get_codes(service: ServiceCall) -> ServiceResponse:
         entity = get_entity(service)
         codes_str = entity.get_str_attr(DeviceAttribute.LOCK_CODES)
-        code_list = []
+        code_list: JsonValueType = []
         if codes_str:
             try:
-                codes = json.loads(codes_str)
+                codes = cast(dict[str, Any], json.loads(codes_str))
             except json.JSONDecodeError:
                 _LOGGER.error("json doc not decodable: %s", codes_str)
                 return {HassStateAttribute.CODES: []}
@@ -109,7 +114,7 @@ def async_register_services(
     async def send_command(service: ServiceCall) -> None:
         entity = get_entity(service)
         cmd = cast(str, service.data.get(ATTR_COMMAND))
-        args = cast(str, service.data.get(ATTR_ARGUMENTS))
+        args = cast(list[str] | str | None, service.data.get(ATTR_ARGUMENTS))
         if args is not None:
             if not isinstance(args, list):
                 args = [args]
@@ -139,23 +144,25 @@ def async_register_services(
         delay = cast(int, service.data.get(ATTR_LENGTH))
         await entity.set_exit_delay(delay)
 
-    def get_target_hubs(service: ServiceCall):
+    def get_target_hubs(service: ServiceCall) -> list[Hub]:
         """
         Return the target hubs for a service call.
 
         If ATTR_HUB is specified, return the hub with that ID. Otherwise,
         return all the hubs.
         """
-        hubs = []
+        hubs: list[Hub] = []
+        domain_data = get_domain_data(hass)
         if ATTR_HUB in service.data:
             hub_id = cast(str, service.data.get(ATTR_HUB)).lower()
-            for hub in hass.data[DOMAIN].values():
+            for hub in domain_data.values():
                 if hub.id == hub_id:
                     hubs.append(hub)
             if len(hubs) == 0:
                 _LOGGER.error("Could not find a hub with ID %s", hub_id)
+                raise ValueError(f"Hub with ID '{hub_id}' not found.")
         else:
-            hubs = cast(list[Hub], hass.data[DOMAIN].values())
+            hubs = list(domain_data.values())
 
         return hubs
 
@@ -180,7 +187,10 @@ def async_register_services(
         supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
-        DOMAIN, ServiceName.SEND_COMMAND, send_command, schema=SEND_COMMAND_SCHEMA
+        DOMAIN,
+        ServiceName.SEND_COMMAND,
+        send_command,
+        schema=SEND_COMMAND_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN, ServiceName.SET_CODE, set_code, schema=SET_CODE_SCHEMA
@@ -192,20 +202,30 @@ def async_register_services(
         schema=SET_CODE_LENGTH_SCHEMA,
     )
     hass.services.async_register(
-        DOMAIN, ServiceName.SET_ENTRY_DELAY, set_entry_delay, schema=SET_DELAY_SCHEMA
+        DOMAIN,
+        ServiceName.SET_ENTRY_DELAY,
+        set_entry_delay,
+        schema=SET_DELAY_SCHEMA,
     )
     hass.services.async_register(
-        DOMAIN, ServiceName.SET_EXIT_DELAY, set_exit_delay, schema=SET_DELAY_SCHEMA
+        DOMAIN,
+        ServiceName.SET_EXIT_DELAY,
+        set_exit_delay,
+        schema=SET_DELAY_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN, ServiceName.SET_HSM, set_hsm, schema=SET_HSM_SCHEMA
     )
     hass.services.async_register(
-        DOMAIN, ServiceName.SET_HUB_MODE, set_hub_mode, schema=SET_HUB_MODE_SCHEMA
+        DOMAIN,
+        ServiceName.SET_HUB_MODE,
+        set_hub_mode,
+        schema=SET_HUB_MODE_SCHEMA,
     )
 
 
 def async_remove_services(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+    _ = config_entry  # Unused but required by interface
     hass.services.async_remove(DOMAIN, ServiceName.CLEAR_CODE)
     hass.services.async_remove(DOMAIN, ServiceName.SET_CODE)
     hass.services.async_remove(DOMAIN, ServiceName.SET_CODE_LENGTH)

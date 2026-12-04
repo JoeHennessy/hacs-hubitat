@@ -31,20 +31,20 @@ _device_attrs = (
 _speeds = {}
 
 
-class HubitatFan(HubitatEntity, FanEntity):
+class HubitatFan(FanEntity, HubitatEntity):
     """Representation of a Hubitat fan."""
 
     def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
         """Initialize a Hubitat fan."""
         HubitatEntity.__init__(self, **kwargs)
         FanEntity.__init__(self)
-        self._attr_supported_features: FanEntityFeature = FanEntityFeature.SET_SPEED  # pyright: ignore[reportIncompatibleVariableOverride]
+        self._attr_supported_features: FanEntityFeature = FanEntityFeature.SET_SPEED
 
         # Enable TURN_ON and TURN_OFF when used with a supporting version of
         # HomeAssistant
         if "TURN_ON" in FanEntityFeature.__members__:
             self._attr_supported_features |= (
-                FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF  # type: ignore
+                FanEntityFeature.TURN_ON | FanEntityFeature.TURN_OFF
             )
             self._enable_turn_on_off_backwards_compatibility: bool = False
 
@@ -137,11 +137,11 @@ class HubitatFan(HubitatEntity, FanEntity):
         )
 
     @override
-    async def async_turn_on(
+    async def async_turn_on(  # type: ignore[override]
         self,
         percentage: int | None = None,
         preset_mode: str | None = None,
-        **kwargs: Any,  # pyright: ignore[reportAny]
+        **kwargs: Any,
     ) -> None:
         """Turn on the switch."""
         _LOGGER.debug(
@@ -160,7 +160,7 @@ class HubitatFan(HubitatEntity, FanEntity):
             await self.send_command(DeviceCommand.SET_SPEED, DeviceState.ON)
 
     @override
-    async def async_turn_off(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the switch."""
         _LOGGER.debug("Turning off %s", self.name)
         if DeviceCapability.SWITCH in self._device.capabilities:
@@ -194,7 +194,9 @@ def is_fan(device: Device, overrides: dict[str, str] | None = None) -> bool:
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Initialize fan devices."""
     _ = create_and_add_entities(

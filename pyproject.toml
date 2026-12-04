@@ -1,59 +1,65 @@
 [project]
 name = "hubitat"
-version = "0.9.43"
+version = "0.12.1"
 description = "A Hubitat integration for Home Assistant"
 authors = [{ name = "Jason Cheatham", email = "jason@jasoncheatham.com" }]
-dependencies = [
-    "pyright>=1.1.359",
-]
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.14.2"
 license = { text = "MIT" }
+dependencies = [
+    "homeassistant>=2025.11.0",
+]
 
 [project.urls]
 homepage = "https://github.com/jason0x43/hacs-hubitat"
 
 [project.optional-dependencies]
 
-#[tool.uv.scripts]
-#test-lint = "pyright custom_components/hubitat"
-#test-test = "pytest tests"
-#test = { chain = ["test-lint", "test-test"] }
-#pub = "python scripts/publish.py"
+[tool.poe]
+verbosity = -1
+
+[tool.poe.tasks]
+_typecheck.shell = "zuban check"
+_typecheck.env = { CLICOLOR_FORCE = '1' }
+_lint.shell = "ruff check"
+_lint.env = { CLICOLOR_FORCE = '1' }
+_formatting.shell = "ruff format --check"
+_formatting.env = { CLICOLOR_FORCE = '1' }
+check.parallel = ["_typecheck", "_lint", "_formatting"]
+check.ignore_fail = 'return_non_zero'
+check-current = "python -m scripts.run_with_current_homeassistant poe -e simple check"
+format = "ruff format"
+test = "pytest tests"
+test-current = "python -m scripts.run_with_current_homeassistant pytest tests"
+smoke = "python scripts/smoke_test.py"
+update-homeassistant = "python scripts/update_homeassistant.py"
+pub = "python scripts/publish.py"
+version = "python scripts/version.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Let Home Assistant install its httpx alias before respx is imported.
+addopts = "-p no:respx"
 filterwarnings = [
     "ignore::DeprecationWarning:pkg_resources",
     "ignore:Inheritance class HomeAssistantApplication:DeprecationWarning",
+    "ignore:.*asyncio\\.iscoroutinefunction.*:DeprecationWarning:litellm\\.litellm_core_utils\\.logging_utils",
 ]
 
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
     "ruff",
-    "pre-commit<3.0.0,>=2.4.0",
-    "homeassistant==2024.11.0",
+    "pre-commit>=3.0.0",
+    "homeassistant",
+    "pytest-homeassistant>=2026.11.0",
     "pytest-asyncio>=0.16.0",
     "setuptools>=62.2.0",
     "tomlkit>=0.12.3",
+    "zuban>=0.7.0",
+    "pytest-cov>=7.1.0",
+    "poethepoet>=0.47.0",
 ]
-
-[tool.pyright]
-include = ["custom_components/hubitat"]
-exclude = ["**/__pycache__"]
-extraPaths = ["__pypackages__/3.9/lib"]
-venvPath = "."
-venv = ".venv"
-stubPath = "."
-reportDuplicateImport = true
-reportMissingImports = true
-reportOptionalCall = true
-reportOptionalMemberAccess = true
-reportOptionalSubscript = true
-reportUnusedClass = true
-reportUnusedFunction = true
-reportUnusedImport = true
-reportUnusedVariable = true
-reportExplicitAny = false
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "PYI", "I"]

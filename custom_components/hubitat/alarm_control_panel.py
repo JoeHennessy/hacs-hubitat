@@ -28,21 +28,21 @@ from .hubitatmaker.types import Device
 
 try:
     from homeassistant.components.alarm_control_panel.const import (
-        AlarmControlPanelState,  # pyright: ignore[reportAssignmentType]
+        AlarmControlPanelState,
     )
-except Exception:
+except ImportError:
     # TODO: Remove this code by 2025.11
 
     from enum import StrEnum
 
     from homeassistant.const import (
-        STATE_ALARM_ARMED_AWAY,  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType]
-        STATE_ALARM_ARMED_HOME,  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType]
-        STATE_ALARM_ARMED_NIGHT,  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType]
-        STATE_ALARM_DISARMED,  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType]
+        STATE_ALARM_ARMED_AWAY,  # type: ignore[attr-defined]
+        STATE_ALARM_ARMED_HOME,  # type: ignore[attr-defined]
+        STATE_ALARM_ARMED_NIGHT,  # type: ignore[attr-defined]
+        STATE_ALARM_DISARMED,  # type: ignore[attr-defined]
     )
 
-    class AlarmControlPanelState(StrEnum):
+    class AlarmControlPanelState(StrEnum):  # type: ignore[no-redef]
         ARMED_AWAY = cast(str, STATE_ALARM_ARMED_AWAY)
         ARMED_HOME = cast(str, STATE_ALARM_ARMED_HOME)
         ARMED_NIGHT = cast(str, STATE_ALARM_ARMED_NIGHT)
@@ -63,8 +63,10 @@ _device_attrs = (
 )
 
 
-class HubitatSecurityKeypad(HubitatEntity, AlarmControlPanelEntity):
+class HubitatSecurityKeypad(AlarmControlPanelEntity, HubitatEntity):
     """Representation of a Hubitat security keypad."""
+
+    _attr_supported_features: AlarmControlPanelEntityFeature
 
     def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
         """Initialize a Hubitat security keypad."""
@@ -81,7 +83,7 @@ class HubitatSecurityKeypad(HubitatEntity, AlarmControlPanelEntity):
             HassStateAttribute.MAX_CODES: self.max_codes,
         }
 
-        self._attr_supported_features: AlarmControlPanelEntityFeature = (  # pyright: ignore[reportIncompatibleVariableOverride]
+        self._attr_supported_features = (
             AlarmControlPanelEntityFeature.ARM_AWAY
             | AlarmControlPanelEntityFeature.ARM_HOME
         )
@@ -96,7 +98,7 @@ class HubitatSecurityKeypad(HubitatEntity, AlarmControlPanelEntity):
     def load_state(self):
         self._attr_changed_by: str | None = self._get_changed_by()
         self._attr_code_format: CodeFormat | None = self._get_code_format()
-        self._attr_alarm_state: AlarmControlPanelState | None = self._get_alarm_state()  # pyright: ignore[reportIncompatibleVariableOverride]
+        self._attr_alarm_state: AlarmControlPanelState | None = self._get_alarm_state()
 
         # TODO: remove this code by 2025.11; state will be handled by
         # _attr_alarm_state

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import socket
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -17,10 +18,10 @@ from aiohttp.client_exceptions import (
     ContentTypeError,
 )
 
-from .const import ID_HSM_STATUS, ID_MODE, DeviceAttribute
+from .const import HUBITAT_CLOUD_HOST, ID_HSM_STATUS, ID_MODE, DeviceAttribute
 from .error import InvalidConfig, InvalidMode, InvalidToken, RequestError
 from .server import Server, create_server
-from .types import Device, Event, Mode
+from .types import Device, Event, HubVariable, Mode
 
 Listener = Callable[[Event], None]
 
@@ -55,13 +56,16 @@ class Hub:
         port: int | None = None,
         event_url: str | None = None,
         ssl_context: SSLContext | None = None,
+        start_server: bool = True,
     ):
         """Initialize a Hubitat hub interface.
 
         host:
           The URL of the host to connect to (e.g., http://10.0.1.99), or just
           the host name/address. If only a name or address are provided, http
-          is assumed.
+          is assumed. A URL with a path (e.g., a Hubitat cloud URL like
+          https://cloud.hubitat.com/api/<hub uid>/apps/<app id>) is used as
+          the Maker API base URL.
         app_id:
           The ID of the Maker API instance this interface should use
         access_token:
@@ -74,12 +78,18 @@ class Hub:
         ssl_context:
           The SSLContext the event listener server will use. Passing in a SSLContext
           object will make the event listener server HTTPS only.
+        start_server:
+          If True (the default), start a local event listener server and point
+          Maker API at it. If False, events must be delivered by some other means
+          (see process_event) to a URL set with set_event_url.
         """
         if not host or not app_id or not access_token:
             raise InvalidConfig()
 
         self._devices: dict[str, Device] = {}
+        self._hub_variables: dict[str, HubVariable] = {}
         self._listeners: dict[str, list[Listener]] = {}
+        self._hub_variable_listeners: dict[str, list[Listener]] = {}
         self._modes: list[Mode] = []
         self._mode_supported: bool | None = None
         self._hsm_status: str | None = None
@@ -91,6 +101,8 @@ class Hub:
         self.token = access_token
         self.mac = ""
         self.ssl_context: SSLContext | None = ssl_context
+        self.use_server: bool = start_server
+        self._default_use_server = start_server
 
         self.set_host(host)
 
@@ -105,6 +117,11 @@ class Hub:
     def devices(self) -> Mapping[str, Device]:
         """Return a list of devices managed by the Hubitat hub."""
         return MappingProxyType(self._devices)
+
+    @property
+    def hub_variables(self) -> Mapping[str, HubVariable]:
+        """Return the Hub Variables authorized in Maker API."""
+        return MappingProxyType(self._hub_variables)
 
     @property
     def mode(self) -> str | None:
@@ -149,6 +166,10 @@ class Hub:
             self._listeners[ID_HSM_STATUS] = []
         self._listeners[ID_HSM_STATUS].append(listener)
 
+    def add_hub_variable_listener(self, name: str, listener: Listener) -> None:
+        """Listen for updates to a Hub Variable."""
+        self._hub_variable_listeners.setdefault(name, []).append(listener)
+
     def remove_device_listeners(self, device_id: str) -> None:
         """Remove all listeners for a particular device."""
         self._listeners[device_id] = []
@@ -175,30 +196,78 @@ class Hub:
     async def load_devices(self, force_refresh: bool = False) -> None:
         """Load the current state of all devices."""
         if force_refresh or len(self._devices) == 0:
-            devices: list[dict[str, Any]] = await self._api_request("devices")
+            devices = cast(list[dict[str, Any]], await self._api_request("devices"))
             _LOGGER.debug("Loaded device list")
 
             # load devices sequentially to avoid overloading the hub
+            loaded_devices: dict[str, tuple[dict[str, Any], Device]] = {}
             for dev in devices:
-                await self._load_device(cast(str, dev["id"]), force_refresh)
+                device_id = cast(str, dev["id"])
+                _LOGGER.debug("Loading device %s", device_id)
+                data = cast(
+                    dict[str, Any], await self._api_request(f"devices/{device_id}")
+                )
+                try:
+                    # Validate every response before changing the live inventory.
+                    loaded_devices[device_id] = (data, Device(data))
+                except Exception:
+                    _LOGGER.error("Invalid device info: %s", data)
+                    raise
 
-    async def start(self) -> None:
+            # Replace the inventory only after every detail request has completed.
+            # Preserve existing instances so already-created entities continue to
+            # receive state changes after a forced refresh.
+            refreshed_devices: dict[str, Device] = {}
+            for device_id, (data, device) in loaded_devices.items():
+                if existing_device := self._devices.get(device_id):
+                    existing_device.update_state(data)
+                    refreshed_devices[device_id] = existing_device
+                else:
+                    refreshed_devices[device_id] = device
+            self._devices = refreshed_devices
+
+    async def load_hub_variables(self) -> None:
+        """Load Hub Variables authorized in Maker API."""
+        variables = cast(list[dict[str, Any]], await self._api_request("hubvariables"))
+        variable_names = set()
+        for properties in variables:
+            name = cast(str, properties["name"])
+            variable_names.add(name)
+            if variable := self._hub_variables.get(name):
+                variable.update(properties)
+            else:
+                self._hub_variables[name] = HubVariable(properties)
+        for name in set(self._hub_variables) - variable_names:
+            self._hub_variables[name].available = False
+
+    async def start(self, force_refresh: bool = False) -> None:
         """Download initial state data, and start an event server if requested.
 
         Hub and device data will not be available until this method has
         completed. Methods that rely on that data will raise an error if called
         before this method has completed.
+
+        force_refresh:
+          If True, force a refresh of all device data even if devices have
+          already been loaded. This is useful when reconnecting after a
+          failed initialization.
         """
 
         self._mode_supported = None
         self._hsm_supported = None
 
+        # First verify we can connect to the hub by loading devices
+        # Don't start the event server until we know the hub is reachable
         try:
-            await self._start_server()
-            await self.load_devices()
+            await self.load_devices(force_refresh=force_refresh)
             _LOGGER.debug("Connected to Hubitat hub at %s", self.host)
         except aiohttp.ClientError as e:
             raise ConnectionError(str(e))
+
+        try:
+            await self.load_hub_variables()
+        except Exception:
+            _LOGGER.warning("Unable to access Hub Variables")
 
         try:
             await self._load_modes()
@@ -214,16 +283,51 @@ class Hub:
             self._hsm_supported = False
             _LOGGER.warning(f"Unable to access HSM status: {e}")
 
+        # Only start the event server after successfully connecting to the hub
+        if self.use_server:
+            await self._start_server()
+
     def stop(self) -> None:
         """Remove all listeners and stop the event server (if running)."""
+        self.stop_event_server()
+        self._listeners = {}
+
+    async def start_event_server(self) -> None:
+        """Start the event server and point Maker API at it.
+
+        This is used as a fallback when a hub created with start_server=False
+        has no other way to receive events. The server runs until stop() is
+        called.
+        """
+        self.use_server = True
+        if self._server is None:
+            await self._start_server()
+
+    def stop_event_server(self) -> None:
+        """Stop the event server, keeping listeners (unlike stop()).
+
+        This is used to stop a fallback server started by start_event_server once
+        events can be delivered another way.
+        """
         if self._server:
             self._server.stop()
-            _LOGGER.info("Stopped event server")
-        self._listeners = {}
+            self._server = None
+            _LOGGER.debug("Stopped event server")
+        self.use_server = self._default_use_server
 
     async def refresh_device(self, device_id: str) -> None:
         """Refresh a device's state."""
         await self._load_device(device_id, force_refresh=True)
+
+    async def set_hub_variable(self, name: str, value: str | float) -> None:
+        """Set an authorized Hub Variable and retain the returned state."""
+        path = f"hubvariables/{quote(name, safe='')}/{quote(str(value), safe='')}"
+        properties = cast(dict[str, Any], await self._api_request(path))
+        variable = self._hub_variables.get(cast(str, properties["name"]))
+        if variable is None:
+            self._hub_variables[cast(str, properties["name"])] = HubVariable(properties)
+        else:
+            variable.update(properties)
 
     async def send_command(
         self, device_id: str, command: str, arg: str | int | None
@@ -236,14 +340,18 @@ class Hub:
         return cast(dict[str, Any], await self._api_request(path))
 
     async def set_event_url(self, event_url: str | None) -> None:
-        """Set the URL that Hubitat will POST device events to."""
-        if not self._server:
-            return
+        """Set the URL that Hubitat will POST device events to.
 
+        If event_url is empty, the URL of the local event server is used (if one
+        is running).
+        """
         if not event_url:
+            if not self._server:
+                return
             event_url = self._server.url
+        # Webhook URLs are secrets, so only log where events are going
+        _LOGGER.info("Setting event update URL to %s", _redact_url(str(event_url)))
         url = quote(str(event_url), safe="")
-        _LOGGER.info("Setting event update URL to %s", url)
         await self._api_request(f"postURL/{url}")
 
     async def set_hsm(self, hsm_mode: str) -> None:
@@ -251,7 +359,7 @@ class Hub:
 
         hsm_mode must be one of the HSM_* constants.
         """
-        new_mode: dict[str, str] = await self._api_request(f"hsm/{hsm_mode}")
+        new_mode = cast(dict[str, str], await self._api_request(f"hsm/{hsm_mode}"))
         self._hsm_status = new_mode["hsm"]
 
     async def set_mode(self, name: str) -> None:
@@ -265,19 +373,26 @@ class Hub:
             _LOGGER.error("Invalid mode: %s", name)
             raise InvalidMode(name)
 
-        new_modes: list[dict[str, Any]] = await self._api_request(f"modes/{id}")
+        new_modes = cast(list[dict[str, Any]], await self._api_request(f"modes/{id}"))
         self._modes = [Mode(m) for m in new_modes]
 
     def set_host(self, host: str) -> None:
         """Set the host address that the hub is accessible at."""
         _LOGGER.debug("Setting host to %s", host)
-        host_url = urlparse(host)
+        # Without a scheme, urlparse treats "host:port" as "scheme:path", so
+        # parse scheme-less values as a network location.
+        host_url = urlparse(host if "://" in host else f"//{host}")
         self.scheme = host_url.scheme or "http"
         self.host = host_url.netloc or host_url.path
 
         base_url = f"{self.scheme}://{self.host}"
         self.base_url = base_url
-        self.api_url = f"{base_url}/apps/api/{self.app_id}"
+
+        if host_url.hostname == HUBITAT_CLOUD_HOST and host_url.path.strip("/"):
+            # A Hubitat cloud URL, which includes the hub's UID
+            self.api_url = f"{base_url}{_get_api_path(host_url.path, self.app_id)}"
+        else:
+            self.api_url = f"{base_url}/apps/api/{self.app_id}"
 
     async def set_port(self, port: int) -> None:
         """Set the port that the event listener server will listen on.
@@ -286,6 +401,8 @@ class Hub:
         """
         self.port = port
         _LOGGER.info("Setting port to %s", port)
+        if not self.use_server:
+            return
         if self._server:
             self._server.stop()
         await self._start_server()
@@ -304,6 +421,8 @@ class Hub:
         else:
             _LOGGER.debug("Enabling SSL for event listener server")
 
+        if not self.use_server:
+            return
         if self._server:
             self._server.stop()
         await self._start_server()
@@ -315,20 +434,32 @@ class Hub:
         """
         await self._api_request("devices")
 
-    def _process_event(self, event: dict[str, Any]) -> None:
-        """Process an event received from the hub."""
+    def process_event(self, event: dict[str, Any]) -> None:
+        """Process an event POSTed by the hub.
+
+        Events come from the built-in event server or from something else, such
+        as a Home Assistant webhook.
+        """
+        content = event.get("content", event)
+        if not isinstance(content, dict):
+            _LOGGER.warning("Received invalid event: %s", event)
+            return
+
+        _LOGGER.debug("Received event: %s", content)
+
         try:
-            content = cast(dict[str, Any], event["content"])
-            _LOGGER.debug("Received event: %s", content)
+            device_id = content["deviceId"]
+            event_name = content["name"]
+            event_value = content["value"]
         except KeyError:
             _LOGGER.warning("Received invalid event: %s", event)
             return
 
-        if content["deviceId"] is not None:
-            device_id = cast(str, content["deviceId"])
-            name = cast(DeviceAttribute, content["name"])
-            value = cast(int | str, content["value"])
-            unit = cast(str, content["unit"])
+        if device_id is not None:
+            device_id = cast(str, device_id)
+            name = cast(DeviceAttribute, event_name)
+            value = cast(int | str, event_value)
+            unit = cast(str, content.get("unit"))
             self._update_device_attr(device_id, name, value, unit)
 
             evt = Event(content)
@@ -336,8 +467,21 @@ class Hub:
             if device_id in self._listeners:
                 for listener in self._listeners[device_id]:
                     listener(evt)
-        elif content["name"] == "mode":
-            name = cast(str, content["value"])
+        elif event_name.startswith("variable:"):
+            variable_name = event_name.removeprefix("variable:")
+            variable = self._hub_variables.get(variable_name)
+            if variable is None:
+                _LOGGER.debug(
+                    "Received update for unauthorized Hub Variable %s", variable_name
+                )
+                return
+            variable.update_value(event_value)
+            evt = Event(content)
+            for listener in self._hub_variable_listeners.get(variable_name, []):
+                listener(evt)
+
+        elif event_name == "mode":
+            name = cast(str, event_value)
             mode_set = False
             for mode in self._modes:
                 if mode.name == name:
@@ -357,8 +501,8 @@ class Hub:
             for listener in self._listeners.get(ID_MODE, []):
                 listener(evt)
 
-        elif content["name"] == "hsmStatus":
-            self._hsm_status = content["value"]
+        elif event_name == "hsmStatus":
+            self._hsm_status = event_value
             evt = Event(content)
             for listener in self._listeners.get(ID_HSM_STATUS, []):
                 listener(evt)
@@ -372,18 +516,34 @@ class Hub:
     ) -> None:
         """Update a device attribute value."""
         _LOGGER.debug(
-            "Updating %s of %s to %s (%s)", attr_name, device_id, value, value_unit
+            "Setting %s to %s (%s) for device %s from api %s at hub %s",
+            attr_name,
+            value,
+            value_unit,
+            device_id,
+            self.app_id,
+            self.host,
         )
         try:
             dev = self._devices[device_id]
         except KeyError:
-            _LOGGER.warning("Tried to update unknown device %s", device_id)
+            _LOGGER.warning(
+                "Tried to update unknown device %s from api %s at hub %s",
+                device_id,
+                self.app_id,
+                self.host,
+            )
             return
 
         try:
             dev.update_attr(attr_name, value, value_unit)
         except KeyError:
-            _LOGGER.warning("Tried to update unknown attribute %s", attr_name)
+            _LOGGER.warning(
+                "Tried to update unknown attribute %s from api %s at hub %s",
+                attr_name,
+                self.app_id,
+                self.host,
+            )
 
     async def _load_device(self, device_id: str, force_refresh: bool = False) -> None:
         """Return full info for a specific device."""
@@ -402,17 +562,17 @@ class Hub:
 
     async def _load_hsm_status(self) -> None:
         """Load the current hub HSM status."""
-        hsm: dict[str, str] = await self._api_request("hsm")
+        hsm = cast(dict[str, str], await self._api_request("hsm"))
         _LOGGER.debug("Loaded hsm status")
         self._hsm_status = hsm["hsm"]
 
     async def _load_modes(self) -> None:
         """Load the current hub mode."""
-        modes: list[dict[str, Any]] = await self._api_request("modes")
+        modes = cast(list[dict[str, Any]], await self._api_request("modes"))
         _LOGGER.debug("Loaded modes")
         self._modes = [Mode(m) for m in modes]
 
-    async def _api_request(  # pyright: ignore[reportAny]
+    async def _api_request(
         self, path: str, method: Literal["GET", "POST"] = "GET"
     ) -> Any:
         """Make a Maker API request."""
@@ -423,8 +583,13 @@ class Hub:
             attempt += 1
             conn = aiohttp.TCPConnector(ssl=False)
             try:
+                timeout = aiohttp.ClientTimeout(total=15)
                 async with aiohttp.request(
-                    method, f"{self.api_url}/{path}", params=params, connector=conn
+                    method,
+                    f"{self.api_url}/{path}",
+                    params=params,
+                    connector=conn,
+                    timeout=timeout,
                 ) as resp:
                     if resp.status >= 400:
                         # retry on server errors or request timeout w/ increasing delay
@@ -452,10 +617,10 @@ class Hub:
                         # sometimes mis-reports the content type as text/html
                         # even though the data is JSON
                         text = await resp.text()
-                        data = json.loads(text)  # pyright: ignore[reportAny]
+                        data = json.loads(text)
                         if "error" in data and data["error"]:
                             raise RequestError(resp)
-                        return data  # pyright: ignore[reportAny]
+                        return data
                     except ContentTypeError as e:
                         text = await resp.text()
                         _LOGGER.warning("Unable to parse as JSON: %s", text)
@@ -465,8 +630,14 @@ class Hub:
                 asyncio.TimeoutError,
                 ContentTypeError,
             ) as e:
-                # catch connection exceptions to retry w/ increasing delay
-                if attempt < MAX_REQUEST_ATTEMPT_COUNT:
+                # Don't retry on connection errors - if we can't reach the hub,
+                # retrying immediately won't help. Higher-level retry logic will
+                # handle reconnection attempts. Do retry on timeouts and content
+                # errors as those might be transient.
+                if (
+                    not isinstance(e, ClientConnectionError)
+                    and attempt < MAX_REQUEST_ATTEMPT_COUNT
+                ):
                     _LOGGER.debug(
                         "%s request to %s failed with %s. Retrying...",
                         method,
@@ -484,13 +655,16 @@ class Hub:
         """Start an event listener server."""
         # First, figure out what address to listen on. Open a connection to
         # the Hubitat hub and see what address it used. This assumes this
-        # machine and the Hubitat hub are on the same network.
+        # machine and the Hubitat hub are on the same network. The host may
+        # include a port (e.g. "hub.example.com:8443"), which socket.connect
+        # can't resolve, so use the bare hostname.
+        hostname = urlparse(self.base_url).hostname or self.host
         with _open_socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect((self.host, 80))
-            address: str = s.getsockname()[0]
+            s.connect((hostname, 80))
+            address = cast(str, s.getsockname()[0])
 
         self._server = create_server(
-            self._process_event, address, self.port or 0, self.ssl_context
+            self.process_event, address, self.port or 0, self.ssl_context
         )
         self._server.start()
         _LOGGER.debug(
@@ -501,6 +675,31 @@ class Hub:
         )
 
         await self.set_event_url(self.event_url)
+
+
+def _redact_url(url: str) -> str:
+    """Return a URL with everything but the scheme and host removed."""
+    parsed = urlparse(url)
+    if not parsed.hostname:
+        return "[redacted]"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme}://{parsed.hostname}{port}/[redacted]"
+
+
+def _get_api_path(path: str, app_id: str) -> str:
+    """Return the Maker API base path for a user-supplied URL path.
+
+    Users may paste a full Maker API URL (e.g., a cloud "get all devices" URL),
+    so anything after the app ID is dropped. If the path doesn't include an app
+    ID, the configured one is appended.
+    """
+    path = path.rstrip("/")
+    match = re.match(r"^(.*?/apps(?:/api)?/\d+)(?:/.*)?$", path)
+    if match:
+        return match.group(1)
+    if path.endswith("/apps"):
+        return f"{path}/{app_id}"
+    return f"{path}/apps/{app_id}"
 
 
 @contextmanager

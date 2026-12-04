@@ -2,14 +2,15 @@
 
 from abc import ABC
 from datetime import datetime
+from functools import cached_property
 from logging import getLogger
 from typing import Any, TypedDict, Unpack
 
 from typing_extensions import override
 
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry
-from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.typing import UndefinedType
 
 from .const import DOMAIN
 from .hub import Hub
@@ -18,6 +19,10 @@ from .types import Removable, UpdateableEntity
 from .util import get_device_identifiers, get_hub_device_id
 
 _LOGGER = getLogger(__name__)
+
+# Newer Home Assistant versions link devices by registry ID (via_device_id) and
+# deprecate linking by identifier (via_device).
+HAS_DEVICE_ID_LOOKUP = hasattr(device_registry, "async_get_device_id_by_identifier")
 
 
 class HubitatBase(Removable):
@@ -103,13 +108,17 @@ class HubitatEntityArgs(TypedDict):
     device: Device
 
 
-class HubitatEntity(HubitatBase, Entity, UpdateableEntity, ABC):
+class HubitatEntity(HubitatBase, UpdateableEntity, ABC):
     """An entity related to a Hubitat device."""
+
+    hass: HomeAssistant
+    _listens_for_device_events: bool = False
 
     def __init__(
         self,
         device_class: str | None = None,
         temp: bool = False,
+        listen_for_device_events: bool = True,
         **kwargs: Unpack[HubitatEntityArgs],
     ):
         """
@@ -121,27 +130,41 @@ class HubitatEntity(HubitatBase, Entity, UpdateableEntity, ABC):
             The device class for this entity; default is None.
         temp : bool
             If true, this is a temporary entity; default is False
+        listen_for_device_events : bool
+            If true, register a Hubitat device event listener.
         """
         HubitatBase.__init__(self, **kwargs)
         UpdateableEntity.__init__(self)
 
         self._attr_name: str | None = self._device.label
         self._attr_unique_id: str | None = get_hub_device_id(self._hub, self._device)
-        self._attr_device_class: str | None = device_class
         self._attr_should_poll: bool = False
         self._attr_device_info: device_registry.DeviceInfo | None = get_device_info(
             self._hub, self._device
         )
-        if not temp:
+        self._listens_for_device_events = listen_for_device_events and not temp
+        if self._listens_for_device_events:
             self._hub.add_device_listener(self._device.id, self.handle_event)
             _LOGGER.debug(
-                "Added device listener for %s (%s)", self._device.id, self.__class__
+                "Added device listener for %s (%s)",
+                self._device.id,
+                self.__class__,
             )
 
     def __del__(self):
-        self._hub.remove_device_listener(self._device.id, self.handle_event)
+        if not getattr(self, "_listens_for_device_events", False):
+            return
+
+        hub = getattr(self, "_hub", None)
+        device = getattr(self, "_device", None)
+        if hub is None or device is None:
+            return
+
+        hub.remove_device_listener(device.id, self.handle_event)
         _LOGGER.debug(
-            "Removed device listener for %s (%s)", self._device.id, self.__class__
+            "Removed device listener for %s (%s)",
+            device.id,
+            self.__class__,
         )
 
     @property
@@ -149,7 +172,18 @@ class HubitatEntity(HubitatBase, Entity, UpdateableEntity, ABC):
     def device_attrs(self) -> tuple[DeviceAttribute, ...] | None:
         return None
 
-    @override
+    def async_schedule_update_ha_state(self): ...
+
+    @cached_property
+    def unique_id(self) -> str | None: ...
+
+    @cached_property
+    def name(self) -> str | UndefinedType | None: ...
+
+    @property
+    def enabled(self) -> bool:  # type: ignore[empty-body]
+        ...
+
     async def async_added_to_hass(self) -> None:
         _LOGGER.debug("Added %s with hass=%s", self, self.hass)
 
@@ -163,7 +197,7 @@ class HubitatEntity(HubitatBase, Entity, UpdateableEntity, ABC):
         await self._hub.send_command(self.device_id, command, arg)
         _LOGGER.debug("sent %s to %s", command, self.device_id)
 
-    def handle_event(self, _event: Event) -> None:
+    def handle_event(self, event: Event) -> None:
         """
         Handle a device event.
 
@@ -186,7 +220,8 @@ class HubitatEventEmitter(HubitatBase):
         entry = self._hub.config_entry
         dreg = device_registry.async_get(self._hub.hass)
         _ = dreg.async_get_or_create(
-            config_entry_id=entry.entry_id, **get_device_info(self._hub, self._device)
+            config_entry_id=entry.entry_id,
+            **get_device_info(self._hub, self._device),
         )
         _LOGGER.debug("Created device for %s", self)
 
@@ -198,16 +233,34 @@ class HubitatEventEmitter(HubitatBase):
 
 def get_device_info(hub: Hub, device: Device) -> device_registry.DeviceInfo:
     """Return the device info."""
-    info: device_registry.DeviceInfo = {
-        "identifiers": get_device_identifiers(hub.id, device.id)
-    }
+    # DeviceInfo is a TypedDict before Home Assistant 2026.11 and a dataclass
+    # after, so it is built from keyword arguments, which both accept.
+    fields: dict[str, Any] = {"identifiers": get_device_identifiers(hub.id, device.id)}
 
     # if this entity's device isn't the hub, link it to the hub
     if device.id != hub.id:
-        info["name"] = device.label
-        info["suggested_area"] = device.room
-        info["via_device"] = (DOMAIN, hub.id)
-        info["model"] = device.type
-        info["manufacturer"] = "Hubitat"
+        fields["name"] = device.label
+        fields["suggested_area"] = device.room
+        if HAS_DEVICE_ID_LOOKUP:
+            try:
+                fields["via_device_id"] = (
+                    device_registry.async_get_device_id_by_identifier(
+                        hub.hass,
+                        (DOMAIN, hub.id),
+                        config_entry_id=hub.config_entry.entry_id,
+                    )
+                )
+            # The hub isn't registered (or the registry isn't available), so
+            # there's nothing to link to. via_device is deprecated in versions
+            # with this lookup, so it isn't used as a fallback. Separate except
+            # clauses keep this parseable on Python 3.13.
+            except TypeError:
+                pass
+            except ValueError:
+                pass
+        else:
+            fields["via_device"] = (DOMAIN, hub.id)
+        fields["model"] = device.type
+        fields["manufacturer"] = "Hubitat"
 
-    return info
+    return device_registry.DeviceInfo(**fields)

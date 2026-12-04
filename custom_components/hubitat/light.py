@@ -2,6 +2,7 @@
 
 import json
 import re
+from functools import partial
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, Unpack, cast, override
 
@@ -11,24 +12,24 @@ from homeassistant.components.light import (
     ATTR_FLASH,
     ATTR_HS_COLOR,
     ATTR_TRANSITION,
-    ColorMode,
     LightEntity,
-    LightEntityFeature,
 )
 
 try:
-    from homeassistant.components.light.const import (  # pyright: ignore[reportMissingImports]
-        DEFAULT_MAX_KELVIN,  # pyright: ignore[reportUnknownVariableType]
-        DEFAULT_MIN_KELVIN,  # pyright: ignore[reportUnknownVariableType]
+    from homeassistant.components.light.const import (
+        DEFAULT_MAX_KELVIN,
+        DEFAULT_MIN_KELVIN,
     )
 except Exception:
-    DEFAULT_MIN_KELVIN = 2000  # pyright: ignore[reportConstantRedefinition]
-    DEFAULT_MAX_KELVIN = 6535  # pyright: ignore[reportConstantRedefinition]
+    DEFAULT_MIN_KELVIN = 2000
+    DEFAULT_MAX_KELVIN = 6535
 
+from homeassistant.components.light.const import ColorMode, LightEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .const import H_CONF_LEGACY_LIGHT_NAME_HEURISTIC
 from .cover import is_cover
 from .device import HubitatEntity, HubitatEntityArgs
 from .entities import create_and_add_entities
@@ -46,40 +47,48 @@ _device_attrs = (
     DeviceAttribute.COLOR_MODE,
     DeviceAttribute.COLOR_NAME,
     DeviceAttribute.COLOR_TEMP,
+    DeviceAttribute.COLOR_TEMP_RANGE,
     DeviceAttribute.HUE,
     DeviceAttribute.LEVEL,
     DeviceAttribute.SATURATION,
     DeviceAttribute.SWITCH,
 )
 
+# Upper limit for a device-reported color temperature range
+_MAX_COLOR_TEMP_KELVIN = 50000
 
-class HubitatLight(HubitatEntity, LightEntity):
+
+class HubitatLight(LightEntity, HubitatEntity):
     """Representation of a Hubitat light."""
+
+    _attr_unique_id: str | None
+    _attr_supported_color_modes: set[ColorMode] | None
+    _attr_supported_features: LightEntityFeature
+    _attr_min_color_temp_kelvin: int
+    _attr_max_color_temp_kelvin: int
 
     def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
         """Initialize a Hubitat light."""
         HubitatEntity.__init__(self, **kwargs)
         LightEntity.__init__(self)
-        self._attr_unique_id: str | None = f"{super().unique_id}::light"
-        self._attr_supported_color_modes: set[ColorMode] | set[str] | None = (
-            self._get_supported_color_modes()
-        )
-        self._attr_supported_features: LightEntityFeature = (  # pyright: ignore[reportIncompatibleVariableOverride]
-            self._get_supported_features()
-        )
-        self._attr_min_color_temp_kelvin: int | None = DEFAULT_MIN_KELVIN
-        self._attr_max_color_temp_kelvin: int | None = DEFAULT_MAX_KELVIN
+        self._attr_unique_id = f"{super().unique_id}::light"
+        self._attr_supported_color_modes = self._get_supported_color_modes()
+        self._attr_supported_features = self._get_supported_features()
         self.load_state()
 
     @override
     def load_state(self):
-        self._attr_color_mode: ColorMode | str | None = self._get_color_mode()
+        self._attr_color_mode: ColorMode | None = self._get_color_mode()
         self._attr_brightness: int | None = self._get_brightness()
         self._attr_color_temp_kelvin: int | None = self._get_color_temp_kelvin()
         self._attr_hs_color: tuple[float, float] | None = self._get_hs_color()
         self._attr_is_on: bool | None = self._get_is_on()
+        (
+            self._attr_min_color_temp_kelvin,
+            self._attr_max_color_temp_kelvin,
+        ) = self._get_color_temp_range()
 
-    def _get_color_mode(self) -> ColorMode | str | None:
+    def _get_color_mode(self) -> ColorMode | None:
         """Return this light's color mode.
 
         Hubitat directly reports CT and RGB color modes. Otherwise we can infer
@@ -124,6 +133,32 @@ class HubitatLight(HubitatEntity, LightEntity):
 
         return temp
 
+    def _get_color_temp_range(self) -> tuple[int, int]:
+        """Return the supported (min, max) color temperature in Kelvin.
+
+        Drivers may report a device's range with a colorTemperatureRange
+        attribute holding a JSON list of two Kelvin values in either order,
+        e.g. "[2202, 6535]". Values are rounded and must be between 1 and
+        _MAX_COLOR_TEMP_KELVIN. If the attribute is missing or invalid, the
+        default range is used.
+        """
+        try:
+            value = self.get_list_attr(DeviceAttribute.COLOR_TEMP_RANGE)
+            if value is None:
+                return DEFAULT_MIN_KELVIN, DEFAULT_MAX_KELVIN
+            low, high = sorted(round(float(v)) for v in value)
+        except (OverflowError, TypeError, ValueError) as e:
+            _LOGGER.debug(
+                "Ignoring invalid color temperature range for %s: %s", self.name, e
+            )
+            return DEFAULT_MIN_KELVIN, DEFAULT_MAX_KELVIN
+        if low <= 0 or high > _MAX_COLOR_TEMP_KELVIN or low == high:
+            _LOGGER.debug(
+                "Ignoring invalid color temperature range for %s: %s", self.name, value
+            )
+            return DEFAULT_MIN_KELVIN, DEFAULT_MAX_KELVIN
+        return low, high
+
     def _get_hs_color(self) -> tuple[float, float] | None:
         """Return the hue and saturation color value [float, float]."""
         mode = self.color_mode
@@ -142,7 +177,7 @@ class HubitatLight(HubitatEntity, LightEntity):
         """Return True if the light is on."""
         return self.get_str_attr(DeviceAttribute.SWITCH) == "on"
 
-    def _get_supported_color_modes(self) -> set[ColorMode] | set[str] | None:
+    def _get_supported_color_modes(self) -> set[ColorMode] | None:
         caps = self._device.capabilities
         supported_modes: set[ColorMode] = set()
 
@@ -183,7 +218,7 @@ class HubitatLight(HubitatEntity, LightEntity):
         return self.get_str_attr(DeviceAttribute.COLOR_NAME)
 
     @override
-    async def async_turn_on(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the light."""
         _LOGGER.debug(f"Turning on {self.name} with {kwargs}")
 
@@ -271,7 +306,7 @@ class HubitatLight(HubitatEntity, LightEntity):
             await self.send_command(DeviceCommand.FLASH)
 
     @override
-    async def async_turn_off(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light."""
         _LOGGER.debug(f"Turning off {self.name}")
         if ATTR_TRANSITION in kwargs:
@@ -281,7 +316,10 @@ class HubitatLight(HubitatEntity, LightEntity):
             await self.send_command(DeviceCommand.OFF)
 
 
-LIGHT_CAPABILITIES = (DeviceCapability.COLOR_TEMP, DeviceCapability.COLOR_CONTROL)
+LIGHT_CAPABILITIES = (
+    DeviceCapability.COLOR_TEMP,
+    DeviceCapability.COLOR_CONTROL,
+)
 
 # Ideally this would be multi-lingual
 MATCH_LIGHT = re.compile(
@@ -290,7 +328,11 @@ MATCH_LIGHT = re.compile(
 )
 
 
-def is_light(device: Device, overrides: dict[str, str] | None = None) -> bool:
+def is_light(
+    device: Device,
+    overrides: dict[str, str] | None = None,
+    use_legacy_label_heuristic: bool = False,
+) -> bool:
     """Return True if device looks like a light."""
     if overrides and overrides.get(device.id) is not None:
         return overrides[device.id] == "light"
@@ -298,8 +340,10 @@ def is_light(device: Device, overrides: dict[str, str] | None = None) -> bool:
     if is_definitely_light(device):
         return True
 
-    if DeviceCapability.SWITCH in device.capabilities and MATCH_LIGHT.search(
-        device.label
+    if (
+        use_legacy_label_heuristic
+        and DeviceCapability.SWITCH in device.capabilities
+        and MATCH_LIGHT.search(device.label)
     ):
         return True
 
@@ -328,8 +372,16 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Initialize light devices."""
+    legacy_label_heuristic = config_entry.data.get(
+        H_CONF_LEGACY_LIGHT_NAME_HEURISTIC, True
+    )
     _ = create_and_add_entities(
-        hass, config_entry, async_add_entities, "light", HubitatLight, is_light
+        hass,
+        config_entry,
+        async_add_entities,
+        "light",
+        HubitatLight,
+        partial(is_light, use_legacy_label_heuristic=legacy_label_heuristic),
     )
 
 

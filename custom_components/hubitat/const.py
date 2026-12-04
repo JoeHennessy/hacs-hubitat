@@ -1,4 +1,5 @@
 """Constants for the Hubitat integration."""
+
 from enum import StrEnum
 from typing import Literal, get_args
 
@@ -53,11 +54,18 @@ H_CONF_HUB = "hub"
 H_CONF_HUBITAT_EVENT = "hubitat_event"
 H_CONF_DEVICE_LIST = "device_list"
 H_CONF_DEVICE_TYPE_OVERRIDES = "device_type_overrides"
+H_CONF_EVENT_URL = "event_url"
+H_CONF_LEGACY_LIGHT_NAME_HEURISTIC = "legacy_light_name_heuristic"
 H_CONF_SERVER_PORT = "server_port"
 H_CONF_SERVER_URL = "server_url"
 H_CONF_SERVER_SSL_CERT = "server_ssl_cert"
 H_CONF_SERVER_SSL_KEY = "server_ssl_key"
 H_CONF_SYNC_AREAS = "sync_areas"
+H_CONF_SYNC_DEVICES = "sync_devices"
+H_CONF_USE_EVENT_SERVER = "use_event_server"
+H_CONF_WEBHOOK_ID = "webhook_id"
+H_SECTION_EVENT_SERVER = "legacy_event_server"
+H_CONF_HUB_ID = "hub_id"
 H_CONF_BUTTON = "button"
 H_CONF_DOUBLE_TAPPED = "double_tapped"
 H_CONF_HELD = "held"
@@ -79,13 +87,16 @@ Platform = Literal[
     "binary_sensor",
     "climate",
     "cover",
+    "datetime",
     "event",
     "fan",
     "light",
     "lock",
+    "number",
     "select",
     "sensor",
     "switch",
+    "text",
     "valve",
 ]
 
@@ -108,9 +119,6 @@ class ServiceName(StrEnum):
 
 class ConfigStep(StrEnum):
     USER = "user"
-    REMOVE_DEVICES = "remove_devices"
-    OVERRIDE_LIGHTS = "override_lights"
-    OVERRIDE_SWITCHES = "override_switches"
 
 
 TEMP_F = "F"
@@ -120,8 +128,17 @@ TEMP_C = "C"
 class TriggerInfo:
     """Trigger metadata."""
 
+    attr: str
+    event: str
+    conf: str
+    subconfs: tuple[str, ...] | None
+
     def __init__(
-        self, attr: str, event: str, conf: str, subconfs: tuple[str, ...] | None = None
+        self,
+        attr: str,
+        event: str,
+        conf: str,
+        subconfs: tuple[str, ...] | None = None,
     ):
         """Initialize a TriggerInfo."""
         self.attr = attr

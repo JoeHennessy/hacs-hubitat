@@ -1,16 +1,21 @@
 {
   "$schema": "../../manifest-schema.json",
-  "version": "0.9.43",
+  "version": "0.12.1",
   "domain": "hubitat",
   "name": "Hubitat",
   "config_flow": true,
-  "documentation": "https://github.com/jason0x43/hacs-hubitat",
+  "documentation": "https://github.com/jason0x43/hacs-hubitat/blob/master/README.md",
   "issue_tracker": "https://github.com/jason0x43/hacs-hubitat/issues",
   "requirements": [],
   "ssdp": [],
   "zeroconf": [],
   "homekit": {},
-  "dependencies": [],
+  "dependencies": [
+    "webhook"
+  ],
+  "after_dependencies": [
+    "cloud"
+  ],
   "codeowners": [
     "@jason0x43"
   ],

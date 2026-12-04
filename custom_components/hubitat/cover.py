@@ -24,11 +24,16 @@ from .hubitatmaker import (
 _LOGGER = getLogger(__name__)
 
 
-class HubitatCover(HubitatEntity, CoverEntity):  # pyright: ignore[reportIncompatibleVariableOverride]
+class HubitatCover(CoverEntity, HubitatEntity):
     """Representation of a Hubitat cover."""
 
     _attribute: DeviceAttribute
     _features: CoverEntityFeature
+    _stop_command: DeviceCommand | None
+    _attr_supported_features: CoverEntityFeature | None
+    _attr_unique_id: str | None
+    _attr_name: str | None
+    _device_attrs: tuple[DeviceAttribute, ...]
 
     def __init__(
         self,
@@ -38,14 +43,24 @@ class HubitatCover(HubitatEntity, CoverEntity):  # pyright: ignore[reportIncompa
         device_class: CoverDeviceClass | None = None,
         **kwargs: Unpack[HubitatEntityArgs],
     ):
-        HubitatEntity.__init__(self, device_class=device_class, **kwargs)
+        HubitatEntity.__init__(self, **kwargs)
         CoverEntity.__init__(self)
-
+        self._attr_device_class = device_class
         self._attribute = attribute
-        self._attr_supported_features: CoverEntityFeature | None = features  # pyright: ignore[reportIncompatibleVariableOverride]
-        self._attr_unique_id: str | None = f"{super().unique_id}::cover::{attribute}"
-        self._attr_name: str | None = f"{super().name} {self._attribute}".title()
-        self._device_attrs: tuple[DeviceAttribute, ...] = (
+        self._stop_command = next(
+            (
+                command
+                for command in (DeviceCommand.STOP_POSITION_CHANGE, DeviceCommand.STOP)
+                if command in self._device.commands
+            ),
+            None,
+        )
+        if self._stop_command is not None:
+            features |= CoverEntityFeature.STOP
+        self._attr_supported_features = features
+        self._attr_unique_id = f"{super().unique_id}::cover::{attribute}"
+        self._attr_name = f"{super().name} {self._attribute}".title()
+        self._device_attrs = (
             self._attribute,
             DeviceAttribute.LEVEL,
             DeviceAttribute.POSITION,
@@ -86,23 +101,31 @@ class HubitatCover(HubitatEntity, CoverEntity):  # pyright: ignore[reportIncompa
         return self._device_attrs
 
     @override
-    async def async_close_cover(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
         _LOGGER.debug("Closing %s", self.name)
         await self.send_command(DeviceCommand.CLOSE)
 
     @override
-    async def async_open_cover(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
         _LOGGER.debug("Opening %s", self.name)
         await self.send_command(DeviceCommand.OPEN)
 
     @override
-    async def async_set_cover_position(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Move the cover to a specific position."""
         pos = cast(str, kwargs[HA_ATTR_POSITION])
         _LOGGER.debug("Setting cover position to %s", pos)
         await self.send_command(DeviceCommand.SET_POSITION, pos)
+
+    @override
+    async def async_stop_cover(self, **kwargs: Any) -> None:
+        """Stop the cover."""
+        if self._stop_command is None:
+            return
+        _LOGGER.debug("Stopping %s", self.name)
+        await self.send_command(self._stop_command)
 
 
 class HubitatDoorControl(HubitatCover):
@@ -198,8 +221,12 @@ async def async_setup_entry(
     """Initialize cover devices."""
     for cap in _COVER_CAPS:
 
-        def is_cover(device: Device, _overrides: dict[str, str] | None = None) -> bool:
-            return _is_cover_type(device, cap[0])
+        def is_cover(
+            device: Device,
+            _overrides: dict[str, str] | None = None,
+            capability: DeviceCapability = cap[0],
+        ) -> bool:
+            return _is_cover_type(device, capability)
 
         _ = create_and_add_entities(
             hass, entry, async_add_entities, "cover", cap[1], is_cover

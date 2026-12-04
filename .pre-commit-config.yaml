@@ -1,19 +1,24 @@
+default_install_hook_types:
+  - pre-commit
+  - pre-push
 repos:
 - repo: local
   hooks:
-  - id: ruff
-    name: ruff
-    entry: uv run ruff check --fix
+  - id: check-quality
+    name: check code quality with current Home Assistant
+    entry: uv run poe check-current
     language: system
     types: [python]
-    require_serial: true
-    files: ^(custom_components|tests)/.+\.py$
-- repo: local
-  hooks:
-  - id: pyright
-    name: pyright
-    entry: uv run pyright
+    stages: ["pre-commit"]
+    require_serial: false
+    always_run: true
+
+  - id: test
+    name: run unit tests with current Home Assistant
+    entry: uv run poe test-current
     language: system
     types: [python]
+    stages: ["pre-push"]
     require_serial: true
-    files: ^(custom_components|tests)/.+\.pyi?$
+    always_run: true
+    pass_filenames: false

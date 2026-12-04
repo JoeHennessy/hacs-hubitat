@@ -4,6 +4,7 @@ import re
 from datetime import date, datetime
 from decimal import Decimal
 from logging import getLogger
+from math import isfinite
 from typing import TYPE_CHECKING, Unpack, override
 
 from custom_components.hubitat.hubitatmaker.const import DeviceCapability
@@ -12,14 +13,12 @@ from homeassistant.components.sensor import (
     SensorEntity,
 )
 from homeassistant.components.sensor.const import (
+    DEVICE_CLASS_UNITS,
     SensorDeviceClass,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
-    CONCENTRATION_PARTS_PER_BILLION,
-    CONCENTRATION_PARTS_PER_MILLION,
     CURRENCY_EURO,
     DEGREE,
     LIGHT_LUX,
@@ -27,10 +26,13 @@ from homeassistant.const import (
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
+    UnitOfInformation,
     UnitOfPower,
+    UnitOfPrecipitationDepth,
     UnitOfPressure,
     UnitOfSpeed,
     UnitOfTemperature,
+    UnitOfTime,
     UnitOfVolume,
     UnitOfVolumetricFlux,
 )
@@ -40,26 +42,48 @@ from homeassistant.helpers.typing import StateType
 
 from .device import HubitatEntity, HubitatEntityArgs
 from .entities import create_and_add_entities
-from .hub import get_hub
+from .hub import Hub, get_hub
 from .hubitatmaker import DeviceAttribute
 from .hubitatmaker.types import Device
 
+try:
+    from homeassistant.const import UnitOfDensity, UnitOfRatio
+
+    CONCENTRATION_MICROGRAMS_PER_CUBIC_METER = UnitOfDensity.MICROGRAMS_PER_CUBIC_METER
+    CONCENTRATION_PARTS_PER_BILLION = UnitOfRatio.PARTS_PER_BILLION
+    CONCENTRATION_PARTS_PER_MILLION = UnitOfRatio.PARTS_PER_MILLION
+except ImportError:
+    # Home Assistant versions before 2026.8 do not expose the replacement units.
+    from homeassistant.const import (
+        CONCENTRATION_MICROGRAMS_PER_CUBIC_METER,
+        CONCENTRATION_PARTS_PER_BILLION,
+        CONCENTRATION_PARTS_PER_MILLION,
+    )
+
 _LOGGER = getLogger(__name__)
 
-PRESSURE_UNITS: dict[str, UnitOfPressure] = {
-    "pa": UnitOfPressure.PA,
-    "hpa": UnitOfPressure.HPA,
-    "kpa": UnitOfPressure.KPA,
-    "bar": UnitOfPressure.BAR,
-    "cbar": UnitOfPressure.CBAR,
-    "mbar": UnitOfPressure.MBAR,
-    "mmhg": UnitOfPressure.MMHG,
-    "inhg": UnitOfPressure.INHG,
-    "psi": UnitOfPressure.PSI,
+HUBITAT_UNIT_ALIASES: dict[SensorDeviceClass, dict[str, str]] = {
+    SensorDeviceClass.TEMPERATURE: {
+        "c": UnitOfTemperature.CELSIUS,
+        "f": UnitOfTemperature.FAHRENHEIT,
+    },
 }
 
 
-class HubitatSensor(HubitatEntity, SensorEntity):
+def _is_finite_number(value: object) -> bool:
+    """Return whether a value is a finite number or a string holding one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return False
+    try:
+        return isfinite(float(value))
+    except ValueError:
+        return False
+    except OverflowError:
+        # An int too large for a float
+        return False
+
+
+class HubitatSensor(SensorEntity, HubitatEntity):
     """A generic Hubitat sensor."""
 
     _attribute: DeviceAttribute
@@ -76,11 +100,19 @@ class HubitatSensor(HubitatEntity, SensorEntity):
         enabled_default: bool | None = None,
         # TODO: load options from device
         options: list[str] | None = None,
+        numeric: bool = False,
         **kwargs: Unpack[HubitatEntityArgs],
     ):
-        """Initialize a battery sensor."""
+        """Initialize a sensor.
+
+        Set numeric for a sensor without a device class whose attribute holds
+        numbers. Its Hubitat unit is used as reported, and values that aren't
+        finite numbers are reported as unknown.
+        """
         HubitatEntity.__init__(self, **kwargs)
         SensorEntity.__init__(self)
+
+        self._numeric = numeric
 
         attr_name = (
             attribute_name
@@ -89,12 +121,10 @@ class HubitatSensor(HubitatEntity, SensorEntity):
         )
 
         self._attribute = attribute
-        self._attr_name: str | None = (
-            f"{super(HubitatEntity, self).name} {attr_name}".title()
-        )
+        self._attr_name: str | None = f"{super().name} {attr_name}".title()
         self._attr_native_unit_of_measurement: str | None = unit
-        self._attr_device_class: SensorDeviceClass | None = device_class  # pyright: ignore[reportIncompatibleVariableOverride]
-        self._attr_state_class: SensorStateClass | str | None = state_class
+        self._attr_device_class: SensorDeviceClass | None = device_class
+        self._attr_state_class: SensorStateClass | None = state_class
         self._attr_unique_id: str | None = f"{super().unique_id}::sensor::{attribute}"
         self._attr_entity_registry_enabled_default: bool = (
             enabled_default if enabled_default is not None else True
@@ -107,9 +137,11 @@ class HubitatSensor(HubitatEntity, SensorEntity):
 
     @override
     def load_state(self):
+        """Load the current value and a supported native unit from Hubitat."""
         self._attr_native_value: StateType | date | datetime | Decimal = (
             self._get_native_value()
         )
+        self._attr_native_unit_of_measurement = self._get_native_unit_of_measurement()
 
     @property
     @override
@@ -119,7 +151,31 @@ class HubitatSensor(HubitatEntity, SensorEntity):
 
     def _get_native_value(self) -> StateType | date | datetime | Decimal:
         """Return this sensor's current value."""
-        return self.get_attr(self._attribute)
+        value = self.get_attr(self._attribute)
+        if self._numeric and not _is_finite_number(value):
+            # Home Assistant rejects non-numeric states for sensors with a
+            # state class or unit, so report values like "n/a" as unknown.
+            return None
+        return value
+
+    def _get_native_unit_of_measurement(self) -> str | None:
+        """Return the Hubitat unit when Home Assistant supports it for this sensor."""
+        attr_unit = self.get_attr_unit(self._attribute)
+        device_class = self.device_class
+        if attr_unit is not None and device_class is not None:
+            attr_unit = HUBITAT_UNIT_ALIASES.get(device_class, {}).get(
+                attr_unit.casefold(), attr_unit
+            )
+            for unit in DEVICE_CLASS_UNITS.get(device_class, set()):
+                if unit is not None and attr_unit.casefold() == str(unit).casefold():
+                    return str(unit)
+
+        if self._numeric and device_class is None and attr_unit:
+            # Without a device class there's no unit list to check against,
+            # so use the unit Hubitat reports as-is.
+            return attr_unit
+
+        return self._attr_native_unit_of_measurement
 
 
 class HubitatBatterySensor(HubitatSensor):
@@ -152,7 +208,7 @@ class HubitatBatterySensor(HubitatSensor):
             except ValueError:
                 # Some devices don't follow the spec
                 # See https://github.com/jason0x43/hacs-hubitat/issues/252#issuecomment-1896327401
-                match = re.match(r"Battery (\d.*)%", value)
+                match = re.match(r"Battery (\d.*)%", str(value))
                 if match:
                     value = float(match.group(1))
         return value
@@ -254,21 +310,8 @@ class HubitatTemperatureSensor(HubitatSensor):
             **kwargs,
         )
 
-    @override
-    def load_state(self):
-        super().load_state()
-        self._attr_native_unit_of_measurement: str | None = (
-            self._get_native_unit_of_measurement()
-        )
-
     def _get_native_unit_of_measurement(self) -> str | None:
-        unit: UnitOfTemperature = self._hub.temperature_unit
-        attr_unit: str | None = self.get_attr_unit(self._attribute)
-        if attr_unit is not None:
-            if "F" in attr_unit:
-                return UnitOfTemperature.FAHRENHEIT
-            return UnitOfTemperature.CELSIUS
-        return unit
+        return super()._get_native_unit_of_measurement() or self._hub.temperature_unit
 
 
 class HubitatDewPointSensor(HubitatTemperatureSensor):
@@ -298,9 +341,6 @@ class HubitatPressureSensor(HubitatSensor):
 
     def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
         """Initialize a pressure sensor."""
-        # Maker API does not expose pressure unit
-        # Override if necessary through customization.py
-        # https://www.home-assistant.io/docs/configuration/customizing-devices/
         super().__init__(
             attribute=DeviceAttribute.PRESSURE,
             unit=UnitOfPressure.MBAR,
@@ -308,24 +348,6 @@ class HubitatPressureSensor(HubitatSensor):
             state_class=SensorStateClass.MEASUREMENT,
             **kwargs,
         )
-
-    @override
-    def load_state(self):
-        super().load_state()
-        self._attr_native_unit_of_measurement: str | None = (
-            self._get_native_unit_of_measurement()
-        )
-
-    def _get_native_unit_of_measurement(self) -> str | None:
-        """Return this sensor's current value."""
-        attr_unit = self.get_attr_unit(self._attribute)
-        if attr_unit is not None:
-            lower_unit = attr_unit.lower()
-            if lower_unit in PRESSURE_UNITS:
-                _LOGGER.debug(f"Using Hubitat unit {attr_unit} for {self.unique_id}")
-                return PRESSURE_UNITS[lower_unit]
-        _LOGGER.debug(f"Using default unit mbar for {self.unique_id}")
-        return UnitOfPressure.MBAR
 
 
 class HubitatCarbonDioxide(HubitatSensor):
@@ -527,9 +549,9 @@ class HubitatRainDailySensor(HubitatSensor):
         """Initialize a rain daily sensor."""
         super().__init__(
             attribute=DeviceAttribute.RAIN_DAILY,
-            unit=(UnitOfVolumetricFlux.MILLIMETERS_PER_HOUR),
-            device_class=SensorDeviceClass.PRECIPITATION_INTENSITY,
-            state_class=SensorStateClass.MEASUREMENT,
+            unit=UnitOfPrecipitationDepth.MILLIMETERS,
+            device_class=SensorDeviceClass.PRECIPITATION,
+            state_class=SensorStateClass.TOTAL_INCREASING,
             **kwargs,
         )
 
@@ -542,8 +564,8 @@ class HubitatWindDirectionSensor(HubitatSensor):
         super().__init__(
             attribute=DeviceAttribute.WIND_DIRECTION,
             unit=DEGREE,
-            device_class=SensorDeviceClass.WIND_SPEED,
-            state_class=SensorStateClass.MEASUREMENT,
+            device_class=SensorDeviceClass.WIND_DIRECTION,
+            state_class=SensorStateClass.MEASUREMENT_ANGLE,
             **kwargs,
         )
 
@@ -704,6 +726,135 @@ class HubitatHubModeSensor(HubitatSensor):
         )
 
 
+class HubitatCpuSensor(HubitatSensor):
+    """A CPU usage sensor."""
+
+    _attr_icon = "mdi:cpu-64-bit"
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        """Initialize a CPU usage sensor."""
+        super().__init__(
+            attribute=DeviceAttribute.CPU,
+            attribute_name="CPU",
+            unit=PERCENTAGE,
+            device_class=None,
+            state_class=SensorStateClass.MEASUREMENT,
+            **kwargs,
+        )
+
+
+class HubitatFreeMemorySensor(HubitatSensor):
+    """A free memory sensor."""
+
+    _attr_icon = "mdi:memory"
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        """Initialize a free memory sensor."""
+        super().__init__(
+            attribute=DeviceAttribute.FREE_MEMORY,
+            attribute_name="Free Memory",
+            unit=UnitOfInformation.KILOBYTES,
+            device_class=SensorDeviceClass.DATA_SIZE,
+            state_class=SensorStateClass.MEASUREMENT,
+            **kwargs,
+        )
+
+
+class HubitatJvmFreeSensor(HubitatSensor):
+    """A JVM free memory sensor."""
+
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        super().__init__(
+            attribute=DeviceAttribute.JVM_FREE,
+            attribute_name="JVM Free",
+            unit=UnitOfInformation.KILOBYTES,
+            device_class=SensorDeviceClass.DATA_SIZE,
+            state_class=SensorStateClass.MEASUREMENT,
+            **kwargs,
+        )
+
+
+class HubitatJvmSizeSensor(HubitatSensor):
+    """A JVM total size sensor."""
+
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        super().__init__(
+            attribute=DeviceAttribute.JVM_SIZE,
+            attribute_name="JVM Size",
+            unit=UnitOfInformation.KILOBYTES,
+            device_class=SensorDeviceClass.DATA_SIZE,
+            state_class=SensorStateClass.MEASUREMENT,
+            **kwargs,
+        )
+
+
+class HubitatJavaDirectSensor(HubitatSensor):
+    """A Java direct memory sensor."""
+
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        super().__init__(
+            attribute=DeviceAttribute.JAVA_DIRECT,
+            attribute_name="Java Direct",
+            unit=UnitOfInformation.KILOBYTES,
+            device_class=SensorDeviceClass.DATA_SIZE,
+            state_class=SensorStateClass.MEASUREMENT,
+            **kwargs,
+        )
+
+
+class HubitatDbSizeSensor(HubitatSensor):
+    """A database size sensor."""
+
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        super().__init__(
+            attribute=DeviceAttribute.DB_SIZE,
+            attribute_name="DB Size",
+            unit=UnitOfInformation.MEGABYTES,
+            device_class=SensorDeviceClass.DATA_SIZE,
+            state_class=SensorStateClass.MEASUREMENT,
+            **kwargs,
+        )
+
+
+class HubitatHubModelSensor(HubitatSensor):
+    """A hub model sensor."""
+
+    _attr_icon = "mdi:set-top-box"
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        super().__init__(
+            attribute=DeviceAttribute.HUB_MODEL,
+            attribute_name="Hub Model",
+            device_class=SensorDeviceClass.ENUM,
+            **kwargs,
+        )
+
+
+class HubitatUptimeSensor(HubitatSensor):
+    """An uptime sensor."""
+
+    _attr_suggested_display_precision = 0
+
+    def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
+        super().__init__(
+            attribute=DeviceAttribute.UPTIME,
+            unit=UnitOfTime.SECONDS,
+            device_class=SensorDeviceClass.DURATION,
+            state_class=SensorStateClass.TOTAL_INCREASING,
+            **kwargs,
+        )
+
+
 _SENSOR_ATTRS: tuple[
     tuple[DeviceAttribute, type[HubitatSensor], DeviceCapability | None], ...
 ] = (
@@ -714,17 +865,28 @@ _SENSOR_ATTRS: tuple[
     (DeviceAttribute.CARBON_DIOXIDE, HubitatCarbonDioxide, None),
     (DeviceAttribute.CARBON_DIOXIDE_LEVEL, HubitatCarbonDioxideLevel, None),
     (DeviceAttribute.CARBON_MONOXIDE_LEVEL, HubitatCarbonMonoxideLevel, None),
-    (DeviceAttribute.CUMULATIVE_CUBIC_METER, HubitatWaterCumulativeM3Sensor, None),
+    (DeviceAttribute.CPU, HubitatCpuSensor, None),
+    (
+        DeviceAttribute.CUMULATIVE_CUBIC_METER,
+        HubitatWaterCumulativeM3Sensor,
+        None,
+    ),
     (DeviceAttribute.CUMULATIVE_LITER, HubitatWaterCumulativeLiterSensor, None),
     (DeviceAttribute.DAY_CUBIC_METER, HubitatWaterDayM3Sensor, None),
     (DeviceAttribute.DAY_EURO, HubitatWaterDayPriceSensor, None),
     (DeviceAttribute.DAY_LITER, HubitatWaterDayLiterSensor, None),
+    (DeviceAttribute.DB_SIZE, HubitatDbSizeSensor, None),
     (DeviceAttribute.DEW_POINT, HubitatDewPointSensor, None),
     (DeviceAttribute.ENERGY, HubitatEnergySensor, None),
     (DeviceAttribute.ENERGY_SOURCE, HubitatEnergySourceSensor, None),
+    (DeviceAttribute.FREE_MEMORY, HubitatFreeMemorySensor, None),
     (DeviceAttribute.HOME_HEALTH, HubitatHomeHealth, None),
+    (DeviceAttribute.HUB_MODEL, HubitatHubModelSensor, None),
     (DeviceAttribute.HUMIDITY, HubitatHumiditySensor, None),
     (DeviceAttribute.ILLUMINANCE, HubitatIlluminanceSensor, None),
+    (DeviceAttribute.JAVA_DIRECT, HubitatJavaDirectSensor, None),
+    (DeviceAttribute.JVM_FREE, HubitatJvmFreeSensor, None),
+    (DeviceAttribute.JVM_SIZE, HubitatJvmSizeSensor, None),
     (DeviceAttribute.PM1, HubitatPm1Sensor, None),
     (DeviceAttribute.PM10, HubitatPm10Sensor, None),
     (DeviceAttribute.PM25, HubitatPm25Sensor, None),
@@ -735,6 +897,7 @@ _SENSOR_ATTRS: tuple[
     (DeviceAttribute.RAIN_RATE, HubitatRainRateSensor, None),
     (DeviceAttribute.RATE, HubitatRateSensor, None),
     (DeviceAttribute.TEMPERATURE, HubitatTemperatureSensor, None),
+    (DeviceAttribute.UPTIME, HubitatUptimeSensor, None),
     (DeviceAttribute.UV, HubitatUVIndexSensor, None),
     (DeviceAttribute.VOC, HubitatVOC, None),
     (DeviceAttribute.VOC_LEVEL, HubitatVOCLevel, None),
@@ -743,6 +906,27 @@ _SENSOR_ATTRS: tuple[
     (DeviceAttribute.WIND_GUST, HubitatWindGustSensor, None),
     (DeviceAttribute.WIND_SPEED, HubitatWindSpeedSensor, None),
 )
+
+
+def _create_generic_sensor(
+    hub: Hub, device: Device, attribute: DeviceAttribute
+) -> HubitatSensor:
+    """Create a disabled sensor for an attribute with no known sensor type.
+
+    Attributes the driver declares as numbers are measurements, so Home
+    Assistant graphs them and keeps statistics. Other types are shown as text.
+    """
+    is_number = device.attributes[attribute].type == "NUMBER"
+    return HubitatSensor(
+        hub=hub,
+        device=device,
+        attribute=attribute,
+        attribute_name=to_display_name(attribute),
+        enabled_default=False,
+        device_class=None,
+        state_class=SensorStateClass.MEASUREMENT if is_number else None,
+        numeric=is_number,
+    )
 
 
 def is_update_sensor(_device: Device, _overrides: dict[str, str] | None = None) -> bool:
@@ -761,7 +945,12 @@ async def async_setup_entry(
 
     # Add an update sensor for every device
     _ = create_and_add_entities(
-        hass, entry, async_add_entities, "sensor", HubitatUpdateSensor, is_update_sensor
+        hass,
+        entry,
+        async_add_entities,
+        "sensor",
+        HubitatUpdateSensor,
+        is_update_sensor,
     )
 
     for attr in _SENSOR_ATTRS:
@@ -780,7 +969,7 @@ async def async_setup_entry(
 
     # Create sensor entities for any attributes that don't correspond to known
     # sensor types
-    unknown_entities: list[HubitatEntity] = []
+    unknown_entities: list[HubitatSensor] = []
     hub = get_hub(hass, entry.entry_id)
 
     for id in hub.devices:
@@ -793,16 +982,7 @@ async def async_setup_entry(
                     used_device_attrs.add(attr)
         for attr in device.attributes:
             if attr not in used_device_attrs:
-                unknown_entities.append(
-                    HubitatSensor(
-                        hub=hub,
-                        device=device,
-                        attribute=attr,
-                        attribute_name=to_display_name(attr),
-                        enabled_default=False,
-                        device_class=None,
-                    )
-                )
+                unknown_entities.append(_create_generic_sensor(hub, device, attr))
                 _LOGGER.debug(f"Adding generic sensor for {device.id}:{attr}")
 
     if len(unknown_entities) > 0:
@@ -813,11 +993,13 @@ async def async_setup_entry(
 
 
 def add_hub_entities(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add entities for hub services."""
 
-    hub_entities: list[HubitatEntity] = []
+    hub_entities: list[HubitatSensor] = []
     hub = get_hub(hass, entry.entry_id)
 
     if hub.hsm_supported:

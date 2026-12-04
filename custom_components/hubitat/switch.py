@@ -2,10 +2,9 @@
 
 import re
 from enum import StrEnum
+from functools import partial
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, Unpack, override
-
-import voluptuous as vol
 
 from custom_components.hubitat.hubitatmaker.const import DeviceAttribute
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
@@ -15,12 +14,15 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, ICON_ALARM, ServiceName
+from .compat import vol
+from .const import DOMAIN, H_CONF_LEGACY_LIGHT_NAME_HEURISTIC, ICON_ALARM, ServiceName
 from .device import HubitatEntity, HubitatEntityArgs
 from .entities import create_and_add_entities, create_and_add_event_emitters
 from .fan import is_fan
-from .hubitatmaker import Device, DeviceCapability, DeviceCommand
+from .hub import get_hub
+from .hubitatmaker import Device, DeviceCapability, DeviceCommand, HubVariable
 from .light import is_light
+from .variable import HubitatVariableEntity
 
 _LOGGER = getLogger(__name__)
 
@@ -35,7 +37,7 @@ class SwitchType(StrEnum):
     ALARM = "alarm"
 
 
-class HubitatSwitch(HubitatEntity, SwitchEntity):
+class HubitatSwitch(SwitchEntity, HubitatEntity):
     """Representation of a Hubitat switch."""
 
     def __init__(
@@ -46,14 +48,14 @@ class HubitatSwitch(HubitatEntity, SwitchEntity):
         """Initialize a Hubitat switch."""
         HubitatEntity.__init__(self, **kwargs)
         SwitchEntity.__init__(self)
-        self._attr_device_class: SwitchDeviceClass = (  # pyright: ignore[reportIncompatibleVariableOverride]
+        self._attr_device_class: SwitchDeviceClass = (
             SwitchDeviceClass.SWITCH
             if _NAME_TEST.search(self._device.label)
             else SwitchDeviceClass.OUTLET
         )
         self._attr_unique_id: str | None = f"{super().unique_id}::switch"
         if type != SwitchType.SWITCH:
-            self._attr_unique_id += f"::{type}"
+            self._attr_unique_id = (self._attr_unique_id or "") + f"::{type}"
 
         self.load_state()
 
@@ -72,13 +74,13 @@ class HubitatSwitch(HubitatEntity, SwitchEntity):
         return (DeviceAttribute.SWITCH, DeviceAttribute.POWER)
 
     @override
-    async def async_turn_on(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the switch."""
         _LOGGER.debug(f"Turning on {self.name} with {kwargs}")
         await self.send_command(DeviceCommand.ON)
 
     @override
-    async def async_turn_off(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the switch."""
         _LOGGER.debug(f"Turning off {self.name}")
         await self.send_command("off")
@@ -99,11 +101,11 @@ class HubitatAlarm(HubitatSwitch):
     def __init__(self, **kwargs: Unpack[HubitatEntityArgs]):
         """Initialize a Hubitat alarm."""
         super().__init__(type=SwitchType.ALARM, **kwargs)
-        self._attr_name: str | None = f"{super(HubitatEntity, self).name} Alarm".title()
+        self._attr_name: str | None = f"{super().name} Alarm".title()
         self._attr_icon: str | None = ICON_ALARM
 
     @override
-    async def async_turn_on(self, **kwargs: Any) -> None:  # pyright: ignore[reportAny]
+    async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the alarm."""
         _LOGGER.debug("Activating alarm %s", self.name)
         await self.send_command(DeviceCommand.BOTH)
@@ -119,14 +121,42 @@ class HubitatAlarm(HubitatSwitch):
         await self.send_command(DeviceCommand.STROBE)
 
 
-def is_switch(device: Device, overrides: dict[str, str] | None = None) -> bool:
+class HubitatVariableSwitch(HubitatVariableEntity, SwitchEntity):
+    """A boolean Hubitat Hub Variable."""
+
+    def __init__(self, hub, variable: HubVariable) -> None:
+        HubitatVariableEntity.__init__(self, hub, variable, "switch")
+
+    @property
+    def is_on(self) -> bool:
+        value = self._variable.value
+        return value is True or (isinstance(value, str) and value.lower() == "true")
+
+    @is_on.setter
+    def is_on(self, _value: bool | None) -> None:
+        """Switch state is maintained by Hubitat."""
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._set_value("true")
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._set_value("false")
+        self.async_write_ha_state()
+
+
+def is_switch(
+    device: Device,
+    overrides: dict[str, str] | None = None,
+    use_legacy_label_heuristic: bool = False,
+) -> bool:
     """Return True if device looks like a switch."""
     if overrides and overrides.get(device.id) is not None:
         return overrides[device.id] == "switch"
 
     return (
         DeviceCapability.SWITCH in device.capabilities
-        and not is_light(device, overrides)
+        and not is_light(device, overrides, use_legacy_label_heuristic)
         and not is_fan(device, overrides)
     )
 
@@ -151,12 +181,24 @@ def is_button_controller(device: Device) -> bool:
     )
 
 
-def is_simple_switch(device: Device, overrides: dict[str, str] | None = None) -> bool:
-    return is_switch(device, overrides) and not is_energy_meter(device, overrides)
+def is_simple_switch(
+    device: Device,
+    overrides: dict[str, str] | None = None,
+    use_legacy_label_heuristic: bool = False,
+) -> bool:
+    return is_switch(
+        device, overrides, use_legacy_label_heuristic
+    ) and not is_energy_meter(device, overrides)
 
 
-def is_smart_switch(device: Device, overrides: dict[str, str] | None = None) -> bool:
-    return is_switch(device, overrides) and is_energy_meter(device, overrides)
+def is_smart_switch(
+    device: Device,
+    overrides: dict[str, str] | None = None,
+    use_legacy_label_heuristic: bool = False,
+) -> bool:
+    return is_switch(device, overrides, use_legacy_label_heuristic) and is_energy_meter(
+        device, overrides
+    )
 
 
 async def async_setup_entry(
@@ -166,13 +208,20 @@ async def async_setup_entry(
 ) -> None:
     """Initialize switch devices."""
 
+    legacy_label_heuristic = config_entry.data.get(
+        H_CONF_LEGACY_LIGHT_NAME_HEURISTIC, True
+    )
+
     _ = create_and_add_entities(
         hass,
         config_entry,
         async_add_entities,
         "switch",
         HubitatSwitch,
-        is_simple_switch,
+        partial(
+            is_simple_switch,
+            use_legacy_label_heuristic=legacy_label_heuristic,
+        ),
     )
 
     _ = create_and_add_entities(
@@ -181,7 +230,10 @@ async def async_setup_entry(
         async_add_entities,
         "switch",
         HubitatPowerMeterSwitch,
-        is_smart_switch,
+        partial(
+            is_smart_switch,
+            use_legacy_label_heuristic=legacy_label_heuristic,
+        ),
     )
 
     _ = create_and_add_event_emitters(hass, config_entry, is_button_controller)
@@ -216,6 +268,15 @@ async def async_setup_entry(
         hass.services.async_register(
             DOMAIN, ServiceName.ALARM_STROBE_ON, strobe_on, schema=ENTITY_SCHEMA
         )
+
+    hub = get_hub(hass, config_entry.entry_id)
+    async_add_entities(
+        [
+            HubitatVariableSwitch(hub, variable)
+            for variable in hub.hub_variables.values()
+            if variable.type == "boolean"
+        ]
+    )
 
 
 if TYPE_CHECKING:
